@@ -5,12 +5,14 @@ from .warehouse import WarehouseMap
 from .planners import plan_astar, plan_dijkstra, plan_cooperative_astar
 from .deadlock import detect_wait_for_cycles, choose_yield_robot
 from .allocator import assign_hungarian
+from .traffic import TrafficManager
 
 Coord = Tuple[int, int]
 
 class FleetSimulator:
     def __init__(self, num_robots: int = 8, planner: str = "astar", ai_resolution: bool = True):
         self.wh = WarehouseMap()
+        self.traffic = TrafficManager(narrow_aisle_y=3)
         self.planner_name = planner
         self.ai_resolution = ai_resolution
         self.tick = 0
@@ -20,6 +22,9 @@ class FleetSimulator:
         self.tasks: List[Dict] = []
         self.events: List[Dict] = []
         self.heatmap: Dict[str, int] = {}
+        self.history: List[Dict] = []
+        self.last_wait_edges: Dict[str, str] = {}
+        self.last_deadlock_info: Optional[Dict] = None
         self.completed_missions = 0
         self.deadlock_count = 0
         self.recovery_times_ms: List[float] = []
@@ -47,9 +52,11 @@ class FleetSimulator:
                 "status": "IDLE",
                 "priority": random.randint(1, 3),
                 "payload": False,
+                "estop": False,
                 "task_id": None,
                 "goal": None,
                 "path": [],
+                "trajectory": [[x, y]],
                 "wait_ticks": 0,
                 "distance": 0.0,
             })
@@ -75,6 +82,49 @@ class FleetSimulator:
         self.tasks.append(task)
         return task
 
+    def set_estop(self, robot_id: str, active: bool) -> Optional[Dict]:
+        for r in self.robots:
+            if r["id"] == robot_id:
+                r["estop"] = active
+                r["vx"] = 0.0
+                r["vy"] = 0.0
+                if active:
+                    r["status"] = "ESTOP"
+                    self._log("ALERT", f"EMERGENCY STOP engaged on {robot_id}")
+                else:
+                    r["status"] = "TO_DROPOFF" if r["payload"] else ("TO_PICKUP" if r["task_id"] else "IDLE")
+                    self._log("INFO", f"Emergency stop released on {robot_id}")
+                return r
+        return None
+
+    def trigger_deadlock(self, scenario: str = "narrow_aisle") -> Dict:
+        if len(self.robots) < 2:
+            self.spawn_fleet(5)
+        r1, r2 = self.robots[0], self.robots[1]
+        r1["estop"], r2["estop"] = False, False
+        if scenario == "intersection":
+            r1.update({"x": 4, "y": 3, "goal": (7, 3), "status": "TO_DROPOFF", "priority": 2, "payload": True})
+            r2.update({"x": 5, "y": 2, "goal": (5, 4), "status": "TO_DROPOFF", "priority": 1, "payload": True})
+            conflict = [5, 3]
+        else:
+            r1.update({"x": 4, "y": 3, "goal": (9, 3), "status": "TO_DROPOFF", "priority": 2, "payload": True})
+            r2.update({"x": 5, "y": 3, "goal": (1, 3), "status": "TO_DROPOFF", "priority": 1, "payload": True})
+            conflict = [4, 3]
+        r1["path"] = self._plan_path((r1["x"], r1["y"]), r1["goal"], set(), set())
+        r2["path"] = self._plan_path((r2["x"], r2["y"]), r2["goal"], set(), set())
+        r1["trajectory"].append([r1["x"], r1["y"]])
+        r2["trajectory"].append([r2["x"], r2["y"]])
+        self.last_deadlock_info = {
+            "tick": self.tick,
+            "scenario": scenario,
+            "robots": [r1["id"], r2["id"]],
+            "conflict": conflict,
+            "resolution": "Pending next tick",
+            "recovery_ms": 0.0,
+        }
+        self._log("ALERT", f"Triggered {scenario} deadlock: {r1['id']} vs {r2['id']} at {tuple(conflict)}")
+        return self.snapshot()
+
     def _log(self, level: str, message: str):
         self.events.insert(0, {
             "tick": self.tick,
@@ -82,7 +132,7 @@ class FleetSimulator:
             "level": level,
             "message": message,
         })
-        self.events = self.events[:25]
+        self.events = self.events[:30]
 
     def _plan_path(self, start: Coord, goal: Coord, reserved: Set[Tuple[Coord, int]], blocked: Set[Coord]) -> List[Coord]:
         if self.planner_name == "dijkstra":
@@ -95,15 +145,14 @@ class FleetSimulator:
         if not self.running:
             return
         self.tick += 1
+        self.traffic.clear_expired(self.tick)
 
-        # 1. Keep pending mission queue fed
         pending = [t for t in self.tasks if t["status"] == "PENDING"]
         if len(pending) < 4:
             self.create_task()
             pending = [t for t in self.tasks if t["status"] == "PENDING"]
 
-        # 2. Allocate tasks via Hungarian algorithm to idle robots with healthy battery
-        idle_robots = [r for r in self.robots if r["status"] == "IDLE" and r["battery"] > 20.0]
+        idle_robots = [r for r in self.robots if r["status"] == "IDLE" and not r["estop"] and r["battery"] > 20.0]
         if idle_robots and pending:
             assignments = assign_hungarian(idle_robots, pending, congestion_penalty=0.0)
             rmap = {r["id"]: r for r in self.robots}
@@ -114,26 +163,27 @@ class FleetSimulator:
                 r["task_id"] = tid
                 r["goal"] = t["pickup"]
                 r["status"] = "TO_PICKUP"
-                r["path"] = self._plan_path((r["x"], r["y"]), r["goal"], set(), set())
+                busy_cells = {(o["x"], o["y"]) for o in self.robots if o["id"] != r["id"]}
+                r["path"] = self._plan_path((r["x"], r["y"]), r["goal"], set(), busy_cells)
                 t["status"] = "ASSIGNED"
                 t["assigned_to"] = rid
                 self._log("INFO", f"Hungarian assigned {tid} -> {rid} (cost {cost})")
 
-        # 3. Auto-route low-battery idle robots to nearest charger
         for r in self.robots:
-            if r["status"] == "IDLE" and r["battery"] <= 20.0:
+            if r["status"] == "IDLE" and not r["estop"] and r["battery"] <= 20.0:
                 charger = min(self.wh.chargers, key=lambda c: abs(c[0] - r["x"]) + abs(c[1] - r["y"]))
                 r["goal"] = charger
                 r["status"] = "TO_CHARGER"
                 r["path"] = self._plan_path((r["x"], r["y"]), charger, set(), set())
                 self._log("WARN", f"{r['id']} battery low ({r['battery']}%) -> routing to charger {charger}")
 
-        # 4. Build occupancy map and detect wait-for edges
         occ: Dict[Coord, str] = {(r["x"], r["y"]): r["id"] for r in self.robots}
         wait_edges: Dict[str, str] = {}
         reserved: Set[Tuple[Coord, int]] = set()
 
         for r in self.robots:
+            if r["estop"]:
+                continue
             if r["status"] == "CHARGING":
                 r["battery"] = min(100.0, round(r["battery"] + 4.5, 1))
                 if r["battery"] >= 95.0:
@@ -168,20 +218,21 @@ class FleetSimulator:
 
             nxt = r["path"][1]
             holder = occ.get(nxt)
-            if holder and holder != r["id"]:
+            if (holder and holder != r["id"]) or (self.ai_resolution and not self.traffic.reserve(r["id"], nxt, self.tick)):
                 wait_edges[r["id"]] = holder
                 r["wait_ticks"] += 1
                 if r["wait_ticks"] >= 2:
                     r["status"] = "DEADLOCK" if not self.ai_resolution else "WAITING"
                 continue
 
-            # Move robot to next cell
             old = (r["x"], r["y"])
             occ.pop(old, None)
             r["vx"] = float(nxt[0] - r["x"])
             r["vy"] = float(nxt[1] - r["y"])
             r["x"], r["y"] = nxt
             r["path"].pop(0)
+            r["trajectory"].append([nxt[0], nxt[1]])
+            r["trajectory"] = r["trajectory"][-20:]
             r["wait_ticks"] = 0
             r["distance"] += 1.0
             self.total_distance += 1.0
@@ -194,7 +245,7 @@ class FleetSimulator:
             key = f"{nxt[0]},{nxt[1]}"
             self.heatmap[key] = self.heatmap.get(key, 0) + 1
 
-        # 5. Wait-for graph deadlock detection & optional AI resolution
+        self.last_wait_edges = wait_edges
         cycles = detect_wait_for_cycles(wait_edges)
         if cycles:
             self.deadlock_count += len(cycles)
@@ -204,10 +255,9 @@ class FleetSimulator:
             for cycle in cycles:
                 victim_id = choose_yield_robot(cycle, priorities)
                 victim = rmap[victim_id]
-                if self.ai_resolution:
+                if self.ai_resolution and not victim["estop"]:
                     blocked = {(rmap[rid]["x"], rmap[rid]["y"]) for rid in cycle if rid != victim_id}
                     vx, vy = victim["x"], victim["y"]
-                    # Sidestep to a free adjacent cell to break head-on deadlock immediately
                     sidestep_candidates = [
                         n for n in self.wh.graph.neighbors((vx, vy))
                         if n not in occ and n not in self.wh.obstacles
@@ -219,6 +269,8 @@ class FleetSimulator:
                         victim["vx"] = float(sx - vx)
                         victim["vy"] = float(sy - vy)
                         victim["x"], victim["y"] = sx, sy
+                        victim["trajectory"].append([sx, sy])
+                        victim["trajectory"] = victim["trajectory"][-20:]
                         occ[(sx, sy)] = victim_id
                         action = f"sidestepped to ({sx},{sy})"
                     else:
@@ -231,25 +283,52 @@ class FleetSimulator:
                             victim["status"] = "COMMITTING"
                     rec_ms = round((time.perf_counter() - t0) * 1000, 2)
                     self.recovery_times_ms.append(rec_ms)
-                    self._log(
-                        "RESOLVE",
-                        f"Cycle {cycle} -> {victim_id} {action} & replanned via {self.planner_name} ({rec_ms} ms)",
-                    )
+                    msg = f"Cycle {cycle} -> {victim_id} {action} & replanned via {self.planner_name} ({rec_ms} ms)"
+                    self.last_deadlock_info = {
+                        "tick": self.tick,
+                        "robots": cycle,
+                        "conflict": [vx, vy],
+                        "resolution": msg,
+                        "recovery_ms": rec_ms,
+                    }
+                    self._log("RESOLVE", msg)
                 else:
                     victim["status"] = "DEADLOCK"
                     self._log("ALERT", f"DEADLOCK cycle {cycle} (AI Resolution OFF)")
 
+        # Record real time-series analytics point every tick (keep last 60)
+        avg_wait = round(sum(r["wait_ticks"] for r in self.robots) / max(1, len(self.robots)), 2)
+        busy = len([r for r in self.robots if r["status"] not in ("IDLE", "CHARGING", "ESTOP")])
+        util = round((busy / max(1, len(self.robots))) * 100, 1)
+        throughput = round((self.completed_missions / max(1, self.tick)) * 3600, 1)
+        avg_rec = round(sum(self.recovery_times_ms) / len(self.recovery_times_ms), 2) if self.recovery_times_ms else 0.0
+        self.history.append({
+            "tick": self.tick,
+            "throughput": throughput,
+            "utilization": util,
+            "avg_wait": avg_wait,
+            "deadlocks": self.deadlock_count,
+            "recovery_ms": avg_rec,
+            "completed": self.completed_missions,
+            "distance": round(self.total_distance, 1),
+            "energy": round(self.total_energy, 2),
+        })
+        self.history = self.history[-60:]
+
     def snapshot(self) -> Dict:
         active_tasks = len([t for t in self.tasks if t["status"] in ("PENDING", "ASSIGNED")])
         avg_rec = round(sum(self.recovery_times_ms) / len(self.recovery_times_ms), 2) if self.recovery_times_ms else 0.0
+        avg_wait = round(sum(r["wait_ticks"] for r in self.robots) / max(1, len(self.robots)), 2)
         throughput = round((self.completed_missions / max(1, self.tick)) * 3600, 1)
-        busy = len([r for r in self.robots if r["status"] not in ("IDLE", "CHARGING")])
+        busy = len([r for r in self.robots if r["status"] not in ("IDLE", "CHARGING", "ESTOP")])
         util = round((busy / max(1, len(self.robots))) * 100, 1)
         return {
             "tick": self.tick,
             "running": self.running,
             "planner": self.planner_name,
             "ai_resolution": self.ai_resolution,
+            "wait_for_edges": [{"from": k, "to": v} for k, v in self.last_wait_edges.items()],
+            "last_deadlock": self.last_deadlock_info,
             "warehouse": {
                 "width": self.wh.width,
                 "height": self.wh.height,
@@ -262,12 +341,14 @@ class FleetSimulator:
             "tasks": self.tasks[-12:],
             "events": self.events,
             "heatmap": self.heatmap,
+            "history": self.history,
             "metrics": {
                 "throughput_pph": throughput,
                 "completed_missions": self.completed_missions,
                 "pending_missions": active_tasks,
                 "deadlock_count": self.deadlock_count,
                 "avg_recovery_ms": avg_rec,
+                "avg_wait_ticks": avg_wait,
                 "utilization_pct": util,
                 "total_distance": round(self.total_distance, 1),
                 "total_energy": round(self.total_energy, 2),

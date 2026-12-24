@@ -1,3 +1,6 @@
+from engine.predictor import predict_congestion
+from engine.benchmark import run_benchmark
+import csv, io
 import asyncio
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -123,6 +126,79 @@ def export_report():
         "metrics": snap["metrics"],
         "recent_decisions": snap["events"][:15],
     })
+
+
+@app.post("/deadlock/trigger")
+def trigger_deadlock(scenario: str = "narrow_aisle"):
+    return sim.trigger_deadlock(scenario)
+
+@app.post("/robot/{robot_id}/estop")
+def estop_robot(robot_id: str):
+    r = sim.set_estop(robot_id, True)
+    return {"robot": r, "state": sim.snapshot()}
+
+@app.post("/robot/{robot_id}/resume")
+def resume_robot(robot_id: str):
+    r = sim.set_estop(robot_id, False)
+    return {"robot": r, "state": sim.snapshot()}
+
+
+class LayoutEditReq(BaseModel):
+    kind: str  # obstacle | charger | pickup | dropoff
+    x: int
+    y: int
+    action: str = "toggle"
+
+class BenchmarkReq(BaseModel):
+    num_robots: int = 10
+    ticks: int = 35
+    seed: int = 42
+    planners: list[str] = ["astar", "dijkstra", "cooperative_astar", "priority", "cbs"]
+
+@app.get("/predict/congestion")
+def get_congestion_prediction(horizon: int = 5):
+    return predict_congestion(sim.robots, horizon=horizon)
+
+@app.post("/layout/edit")
+def edit_layout(req: LayoutEditReq):
+    coord = (req.x, req.y)
+    if req.kind == "obstacle":
+        if coord in sim.wh.obstacles:
+            sim.wh.obstacles.remove(coord)
+        else:
+            sim.wh.obstacles.add(coord)
+        sim.wh.rebuild_graph()
+    elif req.kind == "charger":
+        if coord in sim.wh.chargers:
+            sim.wh.chargers.remove(coord)
+        else:
+            sim.wh.chargers.append(coord)
+    elif req.kind == "pickup":
+        if coord in sim.wh.pickups:
+            sim.wh.pickups.remove(coord)
+        else:
+            sim.wh.pickups.append(coord)
+    elif req.kind == "dropoff":
+        if coord in sim.wh.dropoffs:
+            sim.wh.dropoffs.remove(coord)
+        else:
+            sim.wh.dropoffs.append(coord)
+    sim._log("INFO", f"Layout updated: {req.kind} at {coord}")
+    return sim.snapshot()
+
+@app.post("/benchmark/run")
+def execute_benchmark(req: BenchmarkReq):
+    results = run_benchmark(num_robots=req.num_robots, ticks=req.ticks, seed=req.seed, planners=req.planners)
+    return {"seed": req.seed, "num_robots": req.num_robots, "ticks": req.ticks, "results": results}
+
+@app.get("/export/report/csv", response_class=PlainTextResponse)
+def export_report_csv():
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["tick", "throughput_pph", "utilization_pct", "avg_wait_ticks", "deadlocks", "recovery_ms", "completed", "distance", "energy"])
+    for h in sim.history:
+        w.writerow([h["tick"], h["throughput"], h["utilization"], h["avg_wait"], h["deadlocks"], h["recovery_ms"], h["completed"], h["distance"], h["energy"]])
+    return buf.getvalue()
 
 @app.websocket("/ws/sim")
 async def websocket_sim(ws: WebSocket):
